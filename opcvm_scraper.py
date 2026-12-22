@@ -3,9 +3,9 @@
 Collecte des tableaux de performances OPCVM publiés par l'ASFIM
 (https://asfim.ma/publications/tableaux-des-performances/).
 
-Le site liste les tableaux (quotidiens/hebdomadaires) via l'API JSON
-`fundshare.asfim.ma/api/counter/`, chaque tableau étant exportable en
-Excel via `fundshare.asfim.ma/api/performances/export/?date=YYYY-MM-DD`.
+Le site liste les tableaux (quotidiens/hebdomadaires) en JSON via
+`asfim.ma/api/fundshare.php?endpoint=counter`, chaque tableau étant exportable
+en Excel via `...?endpoint=performances/export&date=YYYY-MM-DD`.
 
 Ce script est idempotent : chaque exécution ne télécharge que les
 tableaux (dates) qui ne figurent pas encore dans la base SQLite locale,
@@ -38,8 +38,11 @@ from dataclasses import dataclass
 import openpyxl
 import requests
 
-COUNTER_URL = "https://fundshare.asfim.ma/api/counter/"
-EXPORT_URL = "https://fundshare.asfim.ma/api/performances/export/"
+# Point d'accès public utilisé par la page « Tableaux des performances » du site.
+# (L'API directe fundshare.asfim.ma exige une authentification depuis déc. 2026.)
+API_URL = "https://asfim.ma/api/fundshare.php"
+COUNTER_ENDPOINT = "counter"
+EXPORT_ENDPOINT = "performances/export"
 DB_PATH = "opcvm.db"
 USER_AGENT = (
     "Mozilla/5.0 (compatible; bourse-casa-app/1.0; "
@@ -158,8 +161,8 @@ def list_available_reports(session: requests.Session) -> list[Rapport]:
     page_size = 1000
     while True:
         resp = session.get(
-            COUNTER_URL,
-            params={"page": page, "page_size": page_size, "ordering": "date"},
+            API_URL,
+            params={"endpoint": COUNTER_ENDPOINT, "page": page, "page_size": page_size, "ordering": "date"},
             timeout=30,
         )
         resp.raise_for_status()
@@ -179,7 +182,9 @@ def fetch_export(session: requests.Session, date: str, retries: int = 3) -> byte
     last_err = None
     for attempt in range(1, retries + 1):
         try:
-            resp = session.get(EXPORT_URL, params={"date": date}, timeout=60)
+            resp = session.get(
+                API_URL, params={"endpoint": EXPORT_ENDPOINT, "date": date}, timeout=60,
+            )
             resp.raise_for_status()
             return resp.content
         except requests.RequestException as exc:
