@@ -9,6 +9,7 @@ import os
 import re
 import sqlite3
 
+import numpy as np
 import pandas as pd
 import plotly.express as px
 import streamlit as st
@@ -358,6 +359,33 @@ def render_financials():
 # ----------------------------------------------------------------------------
 # Module 2 : OPCVM — performances AN / VL (source ASFIM)
 # ----------------------------------------------------------------------------
+def ajuster_divisions_vl(df: pd.DataFrame) -> pd.DataFrame:
+    """Ajoute `vl_aj` : VL ramenée à l'échelle de la VL la plus récente du fonds.
+
+    Une division (ou un regroupement) de la part se reconnaît à une VL multipliée
+    ou divisée par une puissance de 10 (à 2 % près) alors que l'actif net reste du
+    même ordre de grandeur. Une erreur d'échelle ponctuelle de la source se
+    traduit par deux ruptures inverses et se trouve corrigée de la même façon.
+    La VL publiée (`vl`) n'est pas modifiée.
+    """
+    df = df.sort_values(["code_isin", "date"]).reset_index(drop=True)
+    valides = df[(df["vl"] > 0) & (df["an"] > 0)]
+    precedent = valides.groupby("code_isin")[["vl", "an"]].shift()
+    ratio_vl = valides["vl"] / precedent["vl"]
+    ratio_an = valides["an"] / precedent["an"]
+    exposant = np.log10(ratio_vl).round()
+    rupture = (
+        (exposant != 0)
+        & ((ratio_vl / 10.0 ** exposant - 1).abs() < 0.02)
+        & ratio_an.between(1 / 3, 3)
+    )
+    sauts = exposant.where(rupture, 0.0).reindex(df.index, fill_value=0.0)
+    cumul = sauts.groupby(df["code_isin"]).cumsum()
+    total = sauts.groupby(df["code_isin"]).transform("sum")
+    df["vl_aj"] = df["vl"] * 10.0 ** (total - cumul)
+    return df
+
+
 @st.cache_data(show_spinner="Chargement des données OPCVM…")
 def load_opcvm_data(path: str) -> pd.DataFrame:
     con = sqlite3.connect(path)
@@ -370,16 +398,16 @@ def load_opcvm_data(path: str) -> pd.DataFrame:
     )
     con.close()
     df["date"] = pd.to_datetime(df["date"])
-    return df
+    return ajuster_divisions_vl(df)
 
 
 def valeurs_a_la_date(sous_fonds: pd.DataFrame, cible):
-    """Dernières AN/VL connues à la date cible ou avant (asof)."""
+    """Dernières AN/VL/VL ajustée connues à la date cible ou avant (asof)."""
     avant = sous_fonds[sous_fonds["date"] <= pd.Timestamp(cible)]
     if avant.empty:
-        return None, None, None
+        return None, None, None, None
     ligne = avant.iloc[-1]
-    return ligne["date"].date(), ligne["an"], ligne["vl"]
+    return ligne["date"].date(), ligne["an"], ligne["vl"], ligne["vl_aj"]
 
 
 def render_opcvm():
@@ -470,14 +498,17 @@ def render_opcvm():
     sous = data[data["code_isin"].isin(sel_isins)]
 
     lignes = []
+    fonds_ajustes = []
     for isin in sel_isins:
         sf = sous[sous["code_isin"] == isin]
         if sf.empty:
             continue
-        d0, an0, vl0 = valeurs_a_la_date(sf, date_debut)
-        d1, an1, vl1 = valeurs_a_la_date(sf, date_fin)
-        perf = (vl1 / vl0 - 1) * 100 if vl0 and vl1 else None
+        d0, an0, vl0, vl0_aj = valeurs_a_la_date(sf, date_debut)
+        d1, an1, vl1, vl1_aj = valeurs_a_la_date(sf, date_fin)
+        perf = (vl1_aj / vl0_aj - 1) * 100 if vl0_aj and vl1_aj else None
         fiche = derniere_fiche.loc[isin]
+        if perf is not None and abs((vl1 / vl0) / (vl1_aj / vl0_aj) - 1) > 0.01:
+            fonds_ajustes.append(fiche["opcvm"])
         lignes.append({
             "OPCVM": fiche["opcvm"],
             "Société de gestion": fiche["societe_gestion"],
@@ -527,6 +558,13 @@ def render_opcvm():
         disp, use_container_width=True,
         height=min(600, 60 + 35 * len(disp)),
     )
+
+    if fonds_ajustes:
+        st.info(
+            "Performance ajustée d'un changement d'échelle de la VL (division de la "
+            "part, par exemple) : " + ", ".join(fonds_ajustes)
+            + ". Les VL affichées restent celles publiées par l'ASFIM."
+        )
 
     st.download_button(
         "⬇️ Exporter (CSV)",
@@ -585,8 +623,8 @@ def render_opcvm():
                 (data["code_isin"] == isin_export)
                 & (data["date"] >= pd.Timestamp(exp_debut))
                 & (data["date"] <= pd.Timestamp(exp_fin))
-            ][["date", "an", "vl"]].sort_values("date").rename(
-                columns={"date": "Date", "an": "AN", "vl": "VL"}
+            ][["date", "an", "vl", "vl_aj"]].sort_values("date").rename(
+                columns={"date": "Date", "an": "AN", "vl": "VL", "vl_aj": "VL ajustée"}
             )
             hist["Date"] = hist["Date"].dt.date
 
